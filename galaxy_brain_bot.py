@@ -1521,6 +1521,7 @@ class StatsTracker:
         self.max_answers = max_answers
         self.answered_ids: Set[str] = set()
         self.dirty = False
+        self.status_msg = "No stats loaded"
         self._backup_done_this_session = False
         self._cleanup_old_backups()
         self.stats = self._load()
