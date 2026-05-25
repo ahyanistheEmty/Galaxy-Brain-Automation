@@ -3037,20 +3037,26 @@ class GalaxyBrainBot:
                         title=d["title"], repo=repo_context,
                         answer_preview=answer_text, url=url, answer_length=len(answer_text),
                     )
-                    if answered_count < self.max_answers and idx < len(all_discussions):
-                        delay = random.uniform(300, 420)
-                        from rich.progress import Progress, TimeRemainingColumn, BarColumn, TextColumn
-                        with Progress(
-                            TextColumn("[dim]Next answer in..."),
-                            BarColumn(bar_width=None),
-                            TimeRemainingColumn(),
-                            transient=True,
-                            console=console,
-                        ) as progress:
-                            task = progress.add_task("", total=delay)
-                            while not progress.finished:
-                                time.sleep(1)
-                                progress.advance(task, 1)
+                    if answered_count < self.max_answers:
+                        # Only delay if something genuinely answerable remains ahead
+                        remaining = [
+                            d for _, _, d in all_discussions[idx:]
+                            if not self.stats.has_answered(d["id"])
+                        ]
+                        if remaining:
+                            delay = random.uniform(300, 420)
+                            from rich.progress import Progress, TimeRemainingColumn, BarColumn, TextColumn
+                            with Progress(
+                                TextColumn("[dim]Next answer in..."),
+                                BarColumn(bar_width=None),
+                                TimeRemainingColumn(),
+                                transient=True,
+                                console=console,
+                            ) as progress:
+                                task = progress.add_task("", total=delay)
+                                while not progress.finished:
+                                    time.sleep(1)
+                                    progress.advance(task, 1)
                 else:
                     console.print("[red]Failed to post[/red]")
                     skipped_count += 1
