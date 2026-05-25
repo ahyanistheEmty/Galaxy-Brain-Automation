@@ -192,6 +192,9 @@ try:
     DELAY_MIN_SECONDS            = int(os.getenv("DELAY_MIN_SECONDS", "180"))
     DELAY_MAX_SECONDS            = int(os.getenv("DELAY_MAX_SECONDS", "300"))
 
+    # Session target — 0 = one batch then stop; N = keep going until N answers
+    SESSION_ANSWER_TARGET        = int(os.getenv("SESSION_ANSWER_TARGET", "0"))
+
     # Auto-discovery settings — optional, with sensible defaults
     _discovery_raw = os.getenv("DISCOVERY_TOPICS", "")
     DISCOVERY_TOPICS    = [t.strip() for t in _discovery_raw.split(",") if t.strip()]
@@ -3216,9 +3219,10 @@ class GalaxyBrainBot:
         self._print_banner()
 
         answered = 0
+        target = SESSION_ANSWER_TARGET if SESSION_ANSWER_TARGET > 0 else self.max_answers
 
-        while answered < self.max_answers and not shutdown.requested:
-            remaining = self.max_answers - answered
+        while answered < target and not shutdown.requested:
+            remaining = target - answered
             targets = self._build_target_list(exclude=self.stats.scanned_repos)
             if not targets:
                 console.print("[yellow]No new repos to scan — stopping[/yellow]")
@@ -3228,11 +3232,11 @@ class GalaxyBrainBot:
             answered += batch
             self.stats._save(force=True)
 
-            if answered >= self.max_answers or shutdown.requested:
+            if answered >= target or shutdown.requested or not SESSION_ANSWER_TARGET:
                 break
 
             console.print(
-                f"[yellow]{answered}/{self.max_answers} answers — "
+                f"[yellow]{answered}/{target} answers — "
                 f"discovering more repos for remaining {remaining}...[/yellow]"
             )
             time.sleep(3)
