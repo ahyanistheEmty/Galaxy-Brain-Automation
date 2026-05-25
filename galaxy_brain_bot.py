@@ -1099,7 +1099,7 @@ class GitHubDiscussionsAPI:
             "Authorization": f"Bearer {token}",
             "Accept": "application/vnd.github.v3+json",
         }
-        self._category_cache: Dict[Tuple[str, str], Optional[str]] = {}
+        self._category_cache: Dict[Tuple[str, str], Optional[List[str]]] = {}
         self._coc_cache: Dict[str, Optional[str]] = {}
 
     def _gql(self, query: str, variables: Dict = None, cache_key: str = None) -> Optional[Dict]:
@@ -1377,7 +1377,7 @@ class GitHubDiscussionsAPI:
 
     # ── Category resolver ──────────────────────────────────────────────────────
 
-    def get_qa_category_id(self, owner: str, repo: str) -> Optional[str]:
+    def get_answerable_category_ids(self, owner: str, repo: str) -> Optional[List[str]]:
         cache_key_tuple = (owner, repo)
         if cache_key_tuple in self._category_cache:
             return self._category_cache[cache_key_tuple]
@@ -1402,30 +1402,17 @@ class GitHubDiscussionsAPI:
             return None
 
         nodes = (data.get("repository") or {}).get("discussionCategories", {}).get("nodes", [])
-        qa_keywords  = ["q&a", "question", "help", "support", "q and a"]
-        category_id  = None
+        ids = [n["id"] for n in nodes if n.get("isAnswerable")]
 
-        for node in nodes:
-            if node.get("isAnswerable"):
-                name_lower = node["name"].lower()
-                if any(kw in name_lower for kw in qa_keywords):
-                    category_id = node["id"]
-                    console.print(f"  [dim]{owner}/{repo}: Q&A category '{node['name']}'[/dim]")
-                    break
-
-        if not category_id:
-            for node in nodes:
-                if node.get("isAnswerable"):
-                    category_id = node["id"]
-                    console.print(f"  [dim]{owner}/{repo}: answerable category '{node['name']}' (fallback)[/dim]")
-                    break
-
-        if not category_id:
+        if ids:
+            names = [n["name"] for n in nodes if n.get("isAnswerable")]
+            console.print(f"  [dim]{owner}/{repo}: answerable categories: {', '.join(names)}[/dim]")
+        else:
             console.print(f"  [dim]{owner}/{repo}: no answerable categories — skipping[/dim]")
 
-        self._category_cache[cache_key_tuple] = category_id
-        cache.set(f"cat:{owner}/{repo}", category_id)
-        return category_id
+        self._category_cache[cache_key_tuple] = ids if ids else None
+        cache.set(f"cat:{owner}/{repo}", ids if ids else None)
+        return ids if ids else None
 
     # ── Discussions fetcher ────────────────────────────────────────────────────
 
@@ -1436,8 +1423,8 @@ class GitHubDiscussionsAPI:
         label: Optional[str] = None,
         max_pages: int = 3,
     ) -> List[Dict]:
-        category_id = self.get_qa_category_id(owner, repo)
-        if not category_id:
+        category_ids = self.get_answerable_category_ids(owner, repo)
+        if not category_ids:
             return []
 
         query = """
@@ -1463,33 +1450,36 @@ class GitHubDiscussionsAPI:
         }
         """
         all_discussions: List[Dict] = []
-        cursor = None
 
-        for page in range(max_pages):
+        for category_id in category_ids:
             if shutdown.requested:
                 break
-            variables = {"owner": owner, "name": repo, "categoryId": category_id, "cursor": cursor}
-            ck   = f"discussions:{owner}/{repo}:{page}:{cursor}"
-            data = self._gql(query, variables, cache_key=ck)
-            if not data:
-                break
+            cursor = None
+            for page in range(max_pages):
+                if shutdown.requested:
+                    break
+                variables = {"owner": owner, "name": repo, "categoryId": category_id, "cursor": cursor}
+                ck   = f"discussions:{owner}/{repo}:{category_id}:{page}:{cursor}"
+                data = self._gql(query, variables, cache_key=ck)
+                if not data:
+                    break
 
-            discussions = (data.get("repository") or {}).get("discussions", {})
-            nodes       = discussions.get("nodes", [])
-            page_info   = discussions.get("pageInfo", {})
+                discussions = (data.get("repository") or {}).get("discussions", {})
+                nodes       = discussions.get("nodes", [])
+                page_info   = discussions.get("pageInfo", {})
 
-            for d in nodes:
-                if label:
-                    labels = [l["name"] for l in (d.get("labels") or {}).get("nodes", [])]
-                    if label not in labels:
-                        continue
-                if not d.get("closed"):
-                    all_discussions.append(d)
+                for d in nodes:
+                    if label:
+                        labels = [l["name"] for l in (d.get("labels") or {}).get("nodes", [])]
+                        if label not in labels:
+                            continue
+                    if not d.get("closed"):
+                        all_discussions.append(d)
 
-            if not page_info.get("hasNextPage"):
-                break
-            cursor = page_info.get("endCursor")
-            time.sleep(PAGE_DELAY)
+                if not page_info.get("hasNextPage"):
+                    break
+                cursor = page_info.get("endCursor")
+                time.sleep(PAGE_DELAY)
 
         return all_discussions
 
