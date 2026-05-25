@@ -188,12 +188,9 @@ try:
     MAX_IMAGES_PER_POST   = _require_env_int("MAX_IMAGES_PER_POST")
     MAX_LINKS_PER_POST    = _require_env_int("MAX_LINKS_PER_POST")
 
-    # Session retry — batches to try before giving up (0 = no retry)
-    SESSION_RETRY_BATCHES        = int(os.getenv("SESSION_RETRY_BATCHES", "3"))
-
     # Delay between answers — random range in seconds
-    DELAY_MIN_SECONDS            = int(os.getenv("DELAY_MIN_SECONDS", "300"))
-    DELAY_MAX_SECONDS            = int(os.getenv("DELAY_MAX_SECONDS", "420"))
+    DELAY_MIN_SECONDS            = int(os.getenv("DELAY_MIN_SECONDS", "180"))
+    DELAY_MAX_SECONDS            = int(os.getenv("DELAY_MAX_SECONDS", "300"))
 
     # Auto-discovery settings — optional, with sensible defaults
     _discovery_raw = os.getenv("DISCOVERY_TOPICS", "")
@@ -3220,32 +3217,24 @@ class GalaxyBrainBot:
 
         answered = 0
 
-        for batch_num in range(1, SESSION_RETRY_BATCHES + 1):
-            if shutdown.requested:
-                break
-            if batch_num > 1:
-                console.print(
-                    f"\n[yellow]No answers in batch {batch_num-1} — "
-                    f"trying a fresh batch ({batch_num}/{SESSION_RETRY_BATCHES})...[/yellow]"
-                )
-
-            targets = self._build_target_list(
-                exclude=self.stats.scanned_repos if batch_num > 1 else None,
-            )
+        while answered < self.max_answers and not shutdown.requested:
+            remaining = self.max_answers - answered
+            targets = self._build_target_list(exclude=self.stats.scanned_repos)
             if not targets:
                 console.print("[yellow]No new repos to scan — stopping[/yellow]")
                 break
 
-            batch_answered = self.find_and_answer(targets)
-            answered += batch_answered
-
-            # Persist scanned_repo set so restarts don't re-scan
+            batch = self.find_and_answer(targets)
+            answered += batch
             self.stats._save(force=True)
 
-            if answered > 0 or batch_num >= SESSION_RETRY_BATCHES:
+            if answered >= self.max_answers or shutdown.requested:
                 break
 
-            # Brief pause before next discovery batch
+            console.print(
+                f"[yellow]{answered}/{self.max_answers} answers — "
+                f"discovering more repos for remaining {remaining}...[/yellow]"
+            )
             time.sleep(3)
 
         p = self.stats.badge_progress()
