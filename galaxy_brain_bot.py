@@ -3049,8 +3049,18 @@ class GalaxyBrainBot:
                     )
                     if answered_count < self.max_answers and idx < len(all_discussions):
                         delay = random.uniform(300, 420)
-                        console.print(f"[dim]Waiting {delay:.0f}s ({delay/60:.1f}min)...[/dim]")
-                        time.sleep(delay)
+                        from rich.progress import Progress, TimeRemainingColumn, BarColumn, TextColumn
+                        with Progress(
+                            TextColumn("[dim]Next answer in..."),
+                            BarColumn(bar_width=None),
+                            TimeRemainingColumn(),
+                            transient=True,
+                            console=console,
+                        ) as progress:
+                            task = progress.add_task("", total=delay)
+                            while not progress.finished:
+                                time.sleep(1)
+                                progress.advance(task, 1)
                 else:
                     console.print("[red]Failed to post[/red]")
                     skipped_count += 1
