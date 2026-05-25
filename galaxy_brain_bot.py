@@ -7,6 +7,7 @@ import logging
 import argparse
 import re
 import hashlib
+import random
 import threading
 from collections import defaultdict, deque, OrderedDict
 from datetime import datetime, timedelta, timezone
@@ -129,7 +130,7 @@ logger = logging.getLogger("galaxy_brain")
 MAX_COMMENT_CHARS = 65_536
 BODY_TRUNCATE_CHARS = int(os.getenv("BODY_TRUNCATE_CHARS", "2500"))
 REPO_COOLDOWN_MINUTES = int(os.getenv("REPO_COOLDOWN_MINUTES", "60"))
-STALENESS_DAYS = int(os.getenv("STALENESS_DAYS", "180"))  # skip questions older than this
+STALENESS_DAYS = int(os.getenv("STALENESS_DAYS", "5"))  # skip questions older than this
 
 def _require_env_int(key: str) -> int:
     val = os.getenv(key, "").strip()
@@ -187,11 +188,11 @@ try:
     MAX_IMAGES_PER_POST   = _require_env_int("MAX_IMAGES_PER_POST")
     MAX_LINKS_PER_POST    = _require_env_int("MAX_LINKS_PER_POST")
 
-    # Auto-discovery settings — required from .env
-    _discovery_raw = _require_env_str("DISCOVERY_TOPICS")
+    # Auto-discovery settings — optional, with sensible defaults
+    _discovery_raw = os.getenv("DISCOVERY_TOPICS", "")
     DISCOVERY_TOPICS    = [t.strip() for t in _discovery_raw.split(",") if t.strip()]
-    DISCOVERY_MIN_STARS = _require_env_int("DISCOVERY_MIN_STARS")
-    DISCOVERY_MAX_REPOS = _require_env_int("DISCOVERY_MAX_REPOS")
+    DISCOVERY_MIN_STARS = int(os.getenv("DISCOVERY_MIN_STARS", "500"))
+    DISCOVERY_MAX_REPOS = int(os.getenv("DISCOVERY_MAX_REPOS", "50"))
 
 except EnvironmentError as _env_err:
     print(f"[ERROR] Configuration error: {_env_err}")
@@ -1231,6 +1232,92 @@ class GitHubDiscussionsAPI:
 
         result = list(found.values())[:max_repos]
         console.print(f"[green]Discovered {len(result)} repos with discussions[/green]")
+        return result
+
+    def discover_random_high_star_repos(
+        self,
+        min_stars: int = 500,
+        max_repos: int = 50,
+    ) -> List[Tuple[str, str]]:
+        """
+        Search for high-star repos, shuffle for randomness, verify
+        discussions are enabled via GraphQL, and return validated targets.
+        """
+        console.print(f"\n[bold cyan][Discovery] Searching high-star repos (≥{min_stars} stars)[/bold cyan]")
+
+        # ── Phase 1: REST search for a large pool of high-star repos ──────
+        pool: List[Tuple[str, str]] = []
+        seen: Set[str] = set()
+
+        for page in (1, 2, 3):
+            if shutdown.requested:
+                break
+            query = f"stars:>={min_stars} is:public"
+            try:
+                _rl_github.wait_if_needed()
+                r = requests.get(
+                    f"{self.rest_url}/search/repositories",
+                    headers=self.rest_headers,
+                    params={"q": query, "sort": "updated", "order": "desc",
+                            "per_page": 100, "page": page},
+                    timeout=20,
+                )
+                if r.status_code == 200:
+                    items = r.json().get("items", [])
+                    if not items:
+                        break
+                    for item in items:
+                        key = item["full_name"]
+                        if key not in seen:
+                            seen.add(key)
+                            pool.append((item["owner"]["login"], item["name"]))
+                elif r.status_code == 403:
+                    break
+                time.sleep(0.3)
+            except Exception as e:
+                console.print(f"[yellow]Search error page {page}: {e}[/yellow]")
+                break
+
+        if not pool:
+            console.print("[red]No repos found via search[/red]")
+            return []
+
+        random.shuffle(pool)
+        candidates = pool[:max_repos * 3]
+
+        # ── Phase 2: Verify discussion capability via GraphQL ──────────────
+        validated: List[Tuple[str, str]] = []
+        gql_query = """
+        query RepoDiscussionsEnabled($owner: String!, $name: String!) {
+            repository(owner: $owner, name: $name) {
+                nameWithOwner
+                hasDiscussionsEnabled
+                stargazerCount
+            }
+        }
+        """
+        for owner, repo_name in candidates:
+            if len(validated) >= max_repos or shutdown.requested:
+                break
+            key = f"{owner}/{repo_name}"
+            ck = f"has_discussions:{key}"
+            cached = cache.get(ck)
+            if cached is not None:
+                if cached:
+                    validated.append((owner, repo_name))
+                continue
+            data = self._gql(gql_query, {"owner": owner, "name": repo_name},
+                             cache_key=ck)
+            if data:
+                repo = data.get("repository", {})
+                if repo.get("hasDiscussionsEnabled"):
+                    validated.append((owner, repo_name))
+                    stars = repo.get("stargazerCount", "?")
+                    console.print(f"  [dim]{key} ({stars} ★)[/dim]")
+            time.sleep(0.2)
+
+        result = validated[:max_repos]
+        console.print(f"[green]Found {len(result)} high-star repos with discussions[/green]")
         return result
 
     # ── CoC Fetcher ────────────────────────────────────────────────────────────
@@ -2443,17 +2530,7 @@ def score_answer_quality(answer: str) -> float:
 # Target manager
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _load_hardcoded_targets() -> List[Tuple[str, str]]:
-    raw = os.getenv("DISCUSSION_TARGETS", "").strip()
-    targets = []
-    if raw:
-        for part in raw.split(","):
-            part = part.strip()
-            segs = part.split(":")
-            if len(segs) >= 2:
-                targets.append((segs[0].strip(), segs[1].strip()))
-    return targets
-
+# DISABLED: No hardcoded target list — uses random high-star discovery only.
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Health check server (optional background thread)
@@ -2548,12 +2625,9 @@ class GalaxyBrainBot:
         self.telemetry   = TelemetryClient(self.github_username, self.github_token)
 
         self.max_answers  = min(int(os.getenv("MAX_ANSWERS_PER_SESSION", "10")), 100)
-        self.delay        = int(os.getenv("DELAY_BETWEEN_ANSWERS", "30"))
         self.auto_post    = os.getenv("AUTO_APPROVE_ANSWERS", "false").lower() == "true"
         self.label_filter = os.getenv("LABEL_FILTER", "").strip() or None
 
-        self.use_discovery       = True
-        self.discovery_topics    = DISCOVERY_TOPICS
         self.discovery_min_stars = DISCOVERY_MIN_STARS
         self.discovery_max_repos = DISCOVERY_MAX_REPOS
 
@@ -2573,24 +2647,10 @@ class GalaxyBrainBot:
         self.verbose = False
 
     def _build_target_list(self) -> List[Tuple[str, str]]:
-        hardcoded = _load_hardcoded_targets()
-        seen: Set[str] = {f"{o}/{r}" for o, r in hardcoded}
-        targets = list(hardcoded)
-
-        if self.use_discovery:
-            discovered = self.api.discover_repos_with_discussions(
-                self.discovery_topics, self.discovery_min_stars, self.discovery_max_repos,
-            )
-            for o, r in discovered:
-                key = f"{o}/{r}"
-                if key not in seen:
-                    seen.add(key)
-                    targets.append((o, r))
-
-        console.print(
-            f"[cyan]Total target repos: {len(targets)} "
-            f"({len(hardcoded)} hardcoded + {len(targets)-len(hardcoded)} discovered)[/cyan]"
+        targets = self.api.discover_random_high_star_repos(
+            self.discovery_min_stars, self.discovery_max_repos,
         )
+        console.print(f"[cyan]Total target repos: {len(targets)}[/cyan]")
         return targets
 
     def generate_answer(
@@ -2975,8 +3035,9 @@ class GalaxyBrainBot:
                         answer_preview=answer_text, url=url, answer_length=len(answer_text),
                     )
                     if answered_count < self.max_answers and idx < len(all_discussions):
-                        console.print(f"[dim]Waiting {self.delay}s...[/dim]")
-                        time.sleep(self.delay)
+                        delay = random.uniform(300, 420)
+                        console.print(f"[dim]Waiting {delay:.0f}s ({delay/60:.1f}min)...[/dim]")
+                        time.sleep(delay)
                 else:
                     console.print("[red]Failed to post[/red]")
                     skipped_count += 1
