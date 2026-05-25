@@ -1238,12 +1238,16 @@ class GitHubDiscussionsAPI:
         self,
         min_stars: int = 500,
         max_repos: int = 50,
+        exclude: Optional[Set[str]] = None,
     ) -> List[Tuple[str, str]]:
         """
         Search for high-star repos, shuffle for randomness, verify
         discussions are enabled via GraphQL, and return validated targets.
+        exclude: set of "owner/repo" strings to skip (already scanned).
         """
         console.print(f"\n[bold cyan][Discovery] Searching high-star repos (≥{min_stars} stars)[/bold cyan]")
+
+        exclude = exclude or set()
 
         # ── Phase 1: REST search for a large pool of high-star repos ──────
         pool: List[Tuple[str, str]] = []
@@ -1268,7 +1272,7 @@ class GitHubDiscussionsAPI:
                         break
                     for item in items:
                         key = item["full_name"]
-                        if key not in seen:
+                        if key not in seen and key not in exclude:
                             seen.add(key)
                             pool.append((item["owner"]["login"], item["name"]))
                 elif r.status_code == 403:
@@ -1300,6 +1304,8 @@ class GitHubDiscussionsAPI:
             if len(validated) >= max_repos or shutdown.requested:
                 break
             key = f"{owner}/{repo_name}"
+            if key in exclude:
+                continue
             ck = f"has_discussions:{key}"
             cached = cache.get(ck)
             if cached is not None:
@@ -1607,6 +1613,7 @@ class StatsTracker:
         self.backup_file = "galaxy_brain_stats.json.backup"
         self.max_answers = max_answers
         self.answered_ids: Set[str] = set()
+        self.scanned_repos: Set[str] = set()
         self.dirty = False
         self.status_msg = "No stats loaded"
         self._backup_done_this_session = False
@@ -1652,14 +1659,17 @@ class StatsTracker:
                 data.setdefault("accepted_answers", sum(1 for a in data["answers"] if a.get("accepted")))
                 data.setdefault("lifetime_total",   data["total_answers"])
                 data.setdefault("version", "6.0")
-                self.status_msg = f"Loaded stats - {len(self.answered_ids)} already answered"
+                self.scanned_repos = set(data.get("scanned_repos", []))
+                self.status_msg = f"Loaded stats - {len(self.answered_ids)} answered, {len(self.scanned_repos)} repos scanned"
                 return data
             except Exception as e:
                 self.status_msg = f"Error loading stats: {e}"
                 if os.path.exists(self.backup_file):
                     try:
                         with open(self.backup_file) as f:
-                            return json.load(f)
+                            data = json.load(f)
+                            self.scanned_repos = set(data.get("scanned_repos", []))
+                            return data
                     except Exception:
                         pass
         return {
@@ -1670,12 +1680,13 @@ class StatsTracker:
             "version": "6.0",
         }
 
-    def _save(self):
-        if not self.dirty:
+    def _save(self, force: bool = False):
+        if not self.dirty and not force:
             return
         self._rolling_backup()
         save = self.stats.copy()
         save["answered_discussion_ids"] = list(self.answered_ids)
+        save["scanned_repos"] = list(self.scanned_repos)
         save["last_update"] = datetime.now(timezone.utc).isoformat()
         tmp = f"{self.stats_file}.tmp"
         try:
@@ -2646,9 +2657,9 @@ class GalaxyBrainBot:
         
         self.verbose = False
 
-    def _build_target_list(self) -> List[Tuple[str, str]]:
+    def _build_target_list(self, exclude: Optional[Set[str]] = None) -> List[Tuple[str, str]]:
         targets = self.api.discover_random_high_star_repos(
-            self.discovery_min_stars, self.discovery_max_repos,
+            self.discovery_min_stars, self.discovery_max_repos, exclude=exclude,
         )
         console.print(f"[cyan]Total target repos: {len(targets)}[/cyan]")
         return targets
@@ -2911,8 +2922,10 @@ class GalaxyBrainBot:
         for owner, repo in targets:
             if shutdown.requested:
                 break
+            repo_key = f"{owner}/{repo}"
             console.print(f"\n[bold]Scanning {owner}/{repo}[/bold]")
             discussions = self.api.get_unanswered_discussions(owner, repo, label=self.label_filter)
+            self.stats.scanned_repos.add(repo_key)
             unseen = [d for d in discussions if not self.stats.has_answered(d["id"])]
             console.print(f"  [dim]{len(unseen)} candidates[/dim]")
             for d in unseen:
@@ -3192,8 +3205,36 @@ class GalaxyBrainBot:
     def run(self):
         self._print_banner()
 
-        targets  = self._build_target_list()
-        answered = self.find_and_answer(targets)
+        answered = 0
+        MAX_BATCHES = 3
+
+        for batch_num in range(1, MAX_BATCHES + 1):
+            if shutdown.requested:
+                break
+            if batch_num > 1:
+                console.print(
+                    f"\n[yellow]No answers in batch {batch_num-1} — "
+                    f"trying a fresh batch ({batch_num}/{MAX_BATCHES})...[/yellow]"
+                )
+
+            targets = self._build_target_list(
+                exclude=self.stats.scanned_repos if batch_num > 1 else None,
+            )
+            if not targets:
+                console.print("[yellow]No new repos to scan — stopping[/yellow]")
+                break
+
+            batch_answered = self.find_and_answer(targets)
+            answered += batch_answered
+
+            # Persist scanned_repo set so restarts don't re-scan
+            self.stats._save(force=True)
+
+            if answered > 0 or batch_num >= MAX_BATCHES:
+                break
+
+            # Brief pause before next discovery batch
+            time.sleep(3)
 
         p = self.stats.badge_progress()
         self.webhook.send_batch_summary(
