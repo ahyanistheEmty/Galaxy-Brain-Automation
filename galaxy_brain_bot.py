@@ -2087,7 +2087,7 @@ _GALAXY_BRAIN_CHAIN = re.compile(
     r"(?:^|\?)\s*(?:Actually|Wait|But wait|Hmm|Let me recall|Let'?s think|"
     r"Let'?s recall|Looking at|Wait[,:]|But[,:]|So[,:]|Now[,:]|"
     r"There'?s also|They said|They want|The user|They have|They said)",
-    re.IGNORECASE | re.MULTILINE,
+    re.IGNORECASE,
 )
 
 
@@ -2125,15 +2125,17 @@ def post_process_answer(answer: str) -> str:
     # If the whole answer looks like a reasoning chain (lots of "?" + "Actually"),
     # try to salvage the last paragraph or the final code block; if neither
     # exists, mark it unsalvageable so the caller can retry.
-    if _GALAXY_BRAIN_CHAIN.search(answer):
+    # Require >= 2 matches to trigger — a single "Now," or "Actually" in
+    # normal technical prose should not destroy the answer.
+    if len(_GALAXY_BRAIN_CHAIN.findall(answer)) >= 2:
         # Try to grab last fenced code block + the sentence immediately after it
-        code_block = re.search(r"(```[\s\S]+?```[^\n]*)", answer)
+        code_blocks = re.findall(r"(```[\s\S]+?```[^\n]*)", answer)
         paragraphs_raw = [p.strip() for p in re.split(r"\n{2,}", answer) if p.strip()]
         # Heuristic: last paragraph is the actual answer, earlier ones are thinking
         # Only trust the last paragraph if it does NOT itself contain galaxy-brain signals
         last_para = paragraphs_raw[-1] if paragraphs_raw else ""
-        if code_block and not _GALAXY_BRAIN_CHAIN.search(last_para):
-            answer = code_block.group(1).strip()
+        if code_blocks and not _GALAXY_BRAIN_CHAIN.search(last_para):
+            answer = code_blocks[-1].strip()
             if last_para and last_para != answer:
                 answer = answer + "\n\n" + last_para
         elif last_para and not _GALAXY_BRAIN_CHAIN.search(last_para):
